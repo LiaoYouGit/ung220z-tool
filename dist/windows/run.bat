@@ -14,7 +14,7 @@ if errorlevel 1 (
     exit /b 1
 )
 
-python ung220z.py
+python launcher.py
 echo.
 echo ---------------------------------------------------------------
 echo 运行结束。日志文件在同目录下的 ung220z_*.log

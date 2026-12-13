@@ -19,6 +19,7 @@ ung220z.py —— UNG220Z / Unionman 中国移动网关 凭据提取工具
 """
 import argparse
 import base64
+import contextlib
 import getpass
 import html as html_mod
 import http.cookiejar
@@ -54,6 +55,53 @@ def log(tag, msg):
         _logfh.flush()
 
 
+class _StdoutTee:
+    """stdout 分流：各引擎自带的 print/log 同步写进日志文件。"""
+
+    def __init__(self, raw, fh):
+        self._raw = raw
+        self._fh = fh
+
+    def write(self, s):
+        self._raw.write(s)
+        if self._fh:
+            try:
+                self._fh.write(s)
+                self._fh.flush()
+            except Exception:
+                pass
+        return len(s)
+
+    def flush(self):
+        try:
+            self._raw.flush()
+        except Exception:
+            pass
+
+    def isatty(self):
+        return False
+
+    def fileno(self):
+        return self._raw.fileno()
+
+    def __getattr__(self, name):
+        return getattr(self._raw, name)
+
+
+@contextlib.contextmanager
+def log_tee():
+    """引擎运行期间把窗口输出同步落盘（引擎内部 print 也会进日志文件）。"""
+    old = sys.stdout
+    if _logfh is None:
+        yield
+        return
+    sys.stdout = _StdoutTee(old, _logfh)
+    try:
+        yield
+    finally:
+        sys.stdout = old
+
+
 def dwidth(s):
     return sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in s)
 
@@ -78,6 +126,16 @@ class _SameHostRedirect(urllib.request.HTTPRedirectHandler):
 
 
 _OPENER = urllib.request.build_opener(_SameHostRedirect)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """诊断用：不跟随重定向，把 3xx 当作 HTTPError 抛出以观察跳转目标。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER_NOREDIR = urllib.request.build_opener(_NoRedirect)
 
 
 def _decode(raw, ctype=""):
@@ -263,6 +321,64 @@ def suggest_from_fingerprint(hits, ip):
     else:
         log("HINT", "未识别出固件家族，可用 ontkit probe 进一步探测：")
         log("HINT", "  python3 -m ontkit probe -H %s" % ip)
+
+
+# 电信/联通/移动各方案常见的登录页与 CGI，用于深度指纹
+PROBE_PATHS = [
+    "/index.html", "/webcmcc/index.html",
+    "/boaform/web_gen_dh_key.cgi", "/boaform/web_query_user_show.cgi",
+    "/boaform/set_telnet_enabled_url",
+    "/getpage.gch", "/cgi-bin/luci", "/cu.html",
+    "/login.cgi", "/asp/GetRandCount.asp",
+    "/manager/page/index.html", "/userLogin/login.html",
+    "/ESWeb/Login.aspx", "/fhlogin.cgi",
+]
+
+
+def path_status(ip, path, timeout=6):
+    """探测单条路径，返回「HTTP 状态（含跳转目标）」。"""
+    req = urllib.request.Request("http://%s%s" % (ip, path),
+                                 headers={"User-Agent": "Mozilla/5.0 Chrome/120"})
+    try:
+        with _OPENER_NOREDIR.open(req, timeout=timeout) as r:
+            return "HTTP %d（%d 字节）" % (r.status, len(r.read()))
+    except urllib.error.HTTPError as e:
+        loc = (e.headers or {}).get("Location", "")
+        return "HTTP %d%s" % (e.code, " → %s" % loc if loc else "")
+    except Exception as e:
+        return str(e)
+
+
+def deep_probe(ip, timeout=6):
+    """引擎失败后的深度指纹：双端口首页细节 + 常见路径逐一探测。"""
+    for port in (80, 8080):
+        try:
+            req = urllib.request.Request("http://%s:%d/" % (ip, port),
+                                         headers={"User-Agent": "Mozilla/5.0 Chrome/120"})
+            with _OPENER.open(req, timeout=timeout) as r:
+                status = r.status
+                server = r.headers.get("Server", "-")
+                body = _decode(r.read(), r.headers.get("Content-Type", ""))
+        except urllib.error.HTTPError as e:
+            status = e.code
+            server = (e.headers or {}).get("Server", "-")
+            body = _decode(e.read() or b"", (e.headers or {}).get("Content-Type", ""))
+        except Exception as e:
+            log("PROBE", ":%d 首页不可达：%s" % (port, e))
+            continue
+        t = re.search(r"<title>([^<]*)</title>", body, re.I)
+        log("PROBE", ":%d → HTTP %d  Server=%s  title=%s  长度=%d"
+            % (port, status, server, t.group(1) if t else "-", len(body)))
+        for act in re.findall(r'<form[^>]*action=["\']?([^"\'>\s]+)', body, re.I)[:5]:
+            log("PROBE", "  form action → %s" % act)
+        hits = [name for key, name in MARKERS if key in body.lower()]
+        if hits:
+            log("PROBE", "  特征=%s" % " / ".join(hits))
+        refs = sorted(set(re.findall(r'[A-Za-z0-9_./-]+\.(?:cgi|gch|asp|aspx)', body)))
+        if refs:
+            log("PROBE", "  页面引用接口: %s" % ", ".join(refs[:15]))
+    for path in PROBE_PATHS:
+        log("PROBE", "%-40s → %s" % (path, path_status(ip, path, timeout)))
 
 
 # ─────────────────────────────── Telnet ───────────────────────────────
@@ -572,6 +688,7 @@ FAMILY_LABELS = {
     "zte": "中兴（.gch / webFac）",
     "fiberhome": "烽火（FiberHome）",
     "huawei": "华为（ssmp / CtcApp）",
+    "tewa": "天邑（TEWA，电信定制）",
     "hsan": "九联（HSAN webcmcc）",
 }
 
@@ -594,8 +711,12 @@ def detect_family(ip, timeout=8):
         return "zte", "中兴 .gch 框架"
     if "fiberhome" in joined or "telnetenable.cgi" in joined:
         return "fiberhome", "烽火 FiberHome"
+    # 天邑电信机也带 boaform，须先于 hsan 判断；运维页在 8080
+    if ("telandftpcfg" in joined or "enabletelnet" in joined
+            or "中国电信智能网关" in joined):
+        return "tewa", "天邑 TEWA（电信定制，运维页 8080）"
     if "boaform" in joined or "webcmcc" in joined:
-        return "hsan", "九联 HSAN webcmcc"
+        return "hsan", "boaform/webcmcc 系（九联 HSAN 或其他 boa 固件）"
     if "ssmp" in joined or "cu.html" in joined:
         return "huawei", "华为 ssmp / CtcApp"
     if "cgi-bin/luci" in joined and 8080 in ports:
@@ -610,7 +731,9 @@ def run_fiberhome(ip, a):
         log("WARN", "缺少 ontkit 目录，无法处理烽火设备")
         return 8
     try:
-        mac = input("② 光猫 MAC（背面标签，如 AA:BB:CC:DD:EE:FF）: ").strip()
+        mac = (getattr(a, "mac", None) or "").strip()
+        if not mac:
+            mac = input("② 光猫 MAC（背面标签，如 AA:BB:CC:DD:EE:FF）: ").strip()
     except (EOFError, KeyboardInterrupt):
         log("WARN", "未读取到 MAC，退出")
         return 1
@@ -618,7 +741,8 @@ def run_fiberhome(ip, a):
         log("WARN", "未提供 MAC，退出")
         return 1
     try:
-        name, pwd = fiberhome.FiberHome(ip, 8080).run(mac) or (None, None)
+        with log_tee():
+            name, pwd = fiberhome.FiberHome(ip, 8080).run(mac) or (None, None)
     except Exception as e:
         log("WARN", "烽火流程异常：%s" % e)
         return 1
@@ -663,12 +787,34 @@ def run_hsan(ip, a):
     old = sys.argv
     try:
         sys.argv = ["ung953h1.py", "-i", ip]
-        return ung953h1.main()
+        with log_tee():
+            return ung953h1.main()
     except Exception as e:
         log("WARN", "HSAN 流程异常：%s" % e)
+        if "404" in str(e):
+            log("HINT", "两处挂载点（/boaform/ 与 /aoaform/）都没有这组 CGI，")
+            log("HINT", "该固件不是九联移动版 HSAN，下面打印深度指纹以进一步定位")
+        deep_probe(ip, getattr(a, "timeout", 8))
         return 1
     finally:
         sys.argv = old
+
+
+def run_tewa(ip, a):
+    try:
+        import tewa
+    except ImportError:
+        log("WARN", "缺少 tewa.py，无法处理天邑设备")
+        return 8
+    log("INFO", "使用天邑 TEWA 引擎（8080 运维页 / MAC 推算 su 口令）")
+    try:
+        with log_tee():
+            return tewa.run(ip, a)
+    except Exception as e:
+        log("WARN", "天邑流程异常：%s" % e)
+        with log_tee():
+            deep_probe(ip, getattr(a, "timeout", 8))
+        return 1
 
 
 # ─────────────────────────────── 主流程 ───────────────────────────────
@@ -687,6 +833,7 @@ def main():
     ap.add_argument("--telnet-port", type=int, default=23, help="Telnet 端口，默认 23")
     ap.add_argument("--timeout", type=float, default=8.0, help="网络超时秒数，默认 8")
     ap.add_argument("--unlock", action="store_true", help="Web 被会话锁占住时，重启 httpd 解锁")
+    ap.add_argument("--mac", default=None, help="光猫 MAC（天邑/烽火流程用，不填则交互输入）")
     a = ap.parse_args()
 
     logfile = "ung220z_%s.log" % time.strftime("%Y%m%d_%H%M%S")
@@ -728,6 +875,8 @@ def main():
             return run_huawei(ip, a)
         if fam == "hsan":
             return run_hsan(ip, a)
+        if fam == "tewa":
+            return run_tewa(ip, a)
 
         # ── 中兴 .gch：继续原有流程 ──
         log("INFO", "使用中兴 .gch 引擎")

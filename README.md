@@ -1,7 +1,7 @@
 # ung220z-tool
 
 光猫（ONT）凭据自查工具箱：**UNG220Z 一键提取**，另含多厂商适配包 `ontkit`
-（中兴 / 烽火 / 华为 / 九联），以及固件指纹识别与分家族排障建议。
+（中兴 / 烽火 / 华为 / 天邑 / 九联），以及固件指纹识别与分家族排障建议。
 
 支持机型与验证状态见 [机型兼容性](#机型兼容性)，其中只有 UNG220Z 经过真机验证。
 
@@ -24,10 +24,17 @@
 打包说明：PyInstaller 不能跨平台编译，所以没有现成的 `.exe` 提交在仓库里；
 `build_exe.bat` 需要在 Windows 上执行一次，产物是 `dist\ung220z.exe`。
 
+打包后的 `ung220z.exe` 双击即开**菜单**，直接回车走默认的「1) 全流程」
+（自动识别固件并提取超管密码）；也可选择：天邑 Telnet 已开直接提权、
+天邑自动开 Telnet、su 口令生成、固件识别（probe）、中兴工厂模式、华为流程。
+
 ## 目录结构
 
 ```
+launcher.py         # exe 入口：菜单选择流程（默认全流程）
 ung220z.py          # 主脚本：自动识别家族 + 分发
+tewa.py             # 天邑 TEWA 引擎（含 AES 登录开 Telnet）
+su_gen.py           # 天邑 su 口令生成器
 dist/               # 打包产物
 ├── windows/        #   run.bat / build_exe.bat / 说明
 └── android/        #   Termux 与 Chaquopy 方案说明
@@ -36,7 +43,8 @@ ontkit/             # 多厂商适配包
 ├── zte_factory.py  #   中兴 webFac 工厂模式（AES-ECB 协议）
 ├── zte_web.py      #   中兴 .gch 登录、配置解密、凭据提取
 ├── huawei.py       #   华为 ssmp 登录、开 Telnet（实验性）
-└── core.py         #   HTTP 会话 + Telnet 客户端
+├── core.py         #   HTTP 会话 + Telnet 客户端（支持自定义头）
+└── aes.py          #   纯 Python AES-256-CBC（天邑 AES 登录用）
 models/             # 按型号的入口脚本（自动补默认端口）
 ├── ung853h.py  h3_2.py  g7615.py  hs8145x6.py  b866l1.py
 ```
@@ -363,6 +371,7 @@ python3 models/g7611v2.py -H 192.168.1.1 --mode factory --set-admin 'CMCCAdmin:a
 | GS3202 | ⚠️ 未验证 | 中兴 + 吉比特（移动） | `models/gs3202.py` |
 | 烽火 HG6543C1 | 📄 公开案例 | 烽火，`telnetenable.cgi?key=<MAC>` | `models/hg6543c1.py` |
 | 九联 UNG953H-S | 📄 公开案例 | HSAN webcmcc，DH 会话密钥 | `models/ung953h_s.py` |
+| 天邑 TEWA-1108V 等 | ✅ 实机验证（2026-12，海思平台） | **电信定制**：Telnet 已开→直接提权；未开→用贴纸普通管理员账号密码自动登录 8080（老固件 `login.cgi`；本机型为 `/usr_logon.html` 的 CryptoJS-AES 登录，POST `session_key_show.cgi` 取 `Sessionkey` 头 → POST `web_login_exe.cgi`）→ `entelnet.cgi?Verification_code=<su口令>` 开 Telnet（海思平台用第 5 张表候选）→ su → `telecomadmin get` 回 `TeleAccountPassword=` | `models/tewa1108v.py`，[tewa-modem-extractor](https://github.com/invinciberry/tewa-modem-extractor)、[路由网海思版实测](http://www.luyouwang.net/15578.html)、[恩山实测帖](https://www.right.com.cn/forum/thread-8420737-1-1.html) |
 | 创维 DT741-csf | ❌ 未知 | 家族未确认，先 probe | `models/dt741_csf.py` |
 | 联通 SG631V | ❌ 未知 | 无公开资料，先 probe | `models/sg631v.py` |
 | SK-D740L | ❌ 无资料 | 仅知 23 端口未开 | issue 反馈 |

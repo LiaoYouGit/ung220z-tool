@@ -17,21 +17,27 @@ echo [2/3] 安装 PyInstaller
 python -m pip install -q --upgrade pip
 python -m pip install -q pyinstaller cryptography
 
-echo [3/3] 打包
+echo [3/3] 打包（入口 launcher.py：菜单选择流程，默认全流程）
 pyinstaller --clean --noconfirm ^
   --onefile ^
+  --console ^
   --name ung220z ^
   --collect-submodules ontkit ^
   --hidden-import ontkit ^
-  --hidden-import ung953h1 ^
+  --hidden-import ontkit.aes ^
+  --hidden-import ontkit.cli ^
+  --hidden-import ontkit.core ^
+  --hidden-import tewa ^
+  --hidden-import ung220z ^
+  --hidden-import su_gen ^
   --hidden-import cryptography ^
   --hidden-import cryptography.hazmat.primitives.ciphers ^
-  ung220z.py
+  launcher.py
 
 echo.
 if exist dist\ung220z.exe (
     echo 构建成功：dist\ung220z.exe
-    echo 双击即可运行；日志会写到 exe 所在目录。
+    echo 双击即可运行；菜单里选流程，默认「1) 全流程」。
 ) else (
     echo 构建失败，请把上面的报错发出来。
 )

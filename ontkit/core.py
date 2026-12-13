@@ -55,11 +55,44 @@ class Http:
         self.op = urllib.request.build_opener(
             urllib.request.HTTPCookieProcessor(self.cj), _SameHostRedirect)
         self.op.addheaders = [("User-Agent", UA), ("Referer", self.base + "/")]
+        self.headers = {}
+
+    def set_header(self, name, value):
+        """设置每个请求都携带的头（如天邑固件的 Sessionkey 鉴权头）。"""
+        self.headers[name] = value
+
+    def _capture_sk(self, headers):
+        """跟随服务器响应头里的 Sessionkey（登录后可能轮换），与浏览器一致。"""
+        try:
+            sk = headers.get("Sessionkey") if headers is not None else None
+        except Exception:
+            sk = None
+        if sk:
+            self.headers["Sessionkey"] = sk
+
+    def set_cookie(self, raw):
+        """注入浏览器里复制来的 Cookie 串（'k=v; k2=v2'），复用已登录会话。"""
+        host = urllib.parse.urlparse(self.base).hostname
+        for part in (raw or "").split(";"):
+            part = part.strip()
+            if not part or "=" not in part:
+                continue
+            k, v = part.split("=", 1)
+            self.cj.set_cookie(http.cookiejar.Cookie(
+                version=0, name=k.strip(), value=v.strip(), port=None,
+                port_specified=False, domain=host, domain_specified=False,
+                domain_initial_dot=False, path="/", path_specified=True,
+                secure=False, expires=None, discard=True, comment=None,
+                comment_url=None, rest={}, rfc2109=False))
 
     def get(self, path, raw=False):
+        req = urllib.request.Request(self.base + path)
+        for k, v in self.headers.items():
+            req.add_header(k, v)
         try:
-            with self.op.open(self.base + path, timeout=self.timeout) as r:
+            with self.op.open(req, timeout=self.timeout) as r:
                 data = r.read()
+                self._capture_sk(r.headers)
                 if raw:
                     return data, r.status
                 return decode_body(data, r.headers.get("Content-Type", "")), r.status
@@ -67,6 +100,7 @@ class Http:
             if "重定向" in str(getattr(e, "msg", "")):
                 log("WARN", "已拦截跨主机重定向（可能把凭据转发到第三方）")
                 return (b"" if raw else ""), e.code
+            self._capture_sk(e.headers)
             data = e.read() or b""
             if raw:
                 return data, e.code
@@ -78,9 +112,12 @@ class Http:
         req = urllib.request.Request(self.base + path, data=body)
         if ctype:
             req.add_header("Content-Type", ctype)
+        for k, v in self.headers.items():
+            req.add_header(k, v)
         try:
             with self.op.open(req, timeout=self.timeout) as r:
                 data = r.read()
+                self._capture_sk(r.headers)
                 if raw:
                     return data, r.status
                 return decode_body(data, r.headers.get("Content-Type", "")), r.status
@@ -88,6 +125,7 @@ class Http:
             if "重定向" in str(getattr(e, "msg", "")):
                 log("WARN", "已拦截跨主机重定向（可能把凭据转发到第三方）")
                 return (b"" if raw else ""), e.code
+            self._capture_sk(e.headers)
             data = e.read() or b""
             if raw:
                 return data, e.code
